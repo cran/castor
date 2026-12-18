@@ -1,4 +1,4 @@
-830946b2685dbfcee8555691b0d2293c *DESCRIPTION
+dffd01a4d6d59d5fcf7718700ace0556 *DESCRIPTION
 a75820ca4046863bada50a16190a19f4 *NAMESPACE
 ac4a37b2604daa06852673cd32c40649 *R/RcppExports.R
 48bbb8e6675b8b36f45420f212377339 *R/asr_empirical_probabilities.R
@@ -16,7 +16,7 @@ bfe0fd12c907c06da622ed4fd7717a7e *R/congruent_divergence_times.R
 ed08f210d9d58e430c7302290ff5124a *R/congruent_hbds_model.R
 b7396b1396a07e39e87db9228287499b *R/consensus_taxonomies.R
 2eadd29ccdfa8035e2067e4681070617 *R/consentrait_depth.R
-cbfe9239384e2cf51ded866268f8a1a4 *R/correlate_categorical_traits.R
+560e428d88fee98c31d299d92c91d77a *R/correlate_categorical_traits.R
 b66b4fa39989492d7ed640425496b253 *R/correlate_phylo_geodistances.R
 ddb8a361a9e5c8ae289bfa0b2a206591 *R/count_lineages_through_time.R
 d736e8020a5799df6ce10fb5d6b3baae *R/count_tips_per_node.R
@@ -169,7 +169,7 @@ ad0ac37de87e3623bca06e787cb618b8 *man/congruent_divergence_times.Rd
 4ed9054a98f4c5b5b3bbd08dce66d22a *man/congruent_hbds_model.Rd
 6f3838b0154f1d0a4fac3ecb8ee1a684 *man/consensus_taxonomies.Rd
 320bedcea47b5e9aee230d32e42a3243 *man/consentrait_depth.Rd
-cb96f028e4b268e44d08d56581f30cb0 *man/correlate_categorical_traits.Rd
+141787a7124f328b3d2719b881294a77 *man/correlate_categorical_traits.Rd
 73e2f441cc5d58050a5ba17e3696ce88 *man/correlate_phylo_geodistances.Rd
 e03bc194dda53cbed57a9ea94a2df500 *man/count_lineages_through_time.Rd
 55fc8df376f6820c4e892b418f63ad14 *man/count_tips_per_node.Rd

@@ -7,6 +7,7 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 									value_probs2		= NULL,		# Similar to value_probs1, but for trait 2.
 									inclusion_probs1	= NULL,		# optional, either a numeric vectors of size Nstates1 (applying equally to all trees) or a list of Ntrees such numeric vectors, listing the inclusion probabilities for tips depending on state, for trait 1. Hence, inclusion_probs1[[tr]][s1] is the probability of recording the trait conditioned on the true state being s1, for any given tip in tree tr. inclusion_probs1 can also be NULL, in which case the probability of inclusion/recording of a tip's state is assumed to be the same for all tips and independent of state. If inclusion probabilities don't depend on the state of trait 1, i.e., there are no inclusion biases, there is no benefit in providing inclusion_probs1. For any given tree, only the relative values in inclusion_probs1 matter, not their absolute values; they will be normalized to match the number of non-NAs in the tree under the null's stationarity.
 									inclusion_probs2	= NULL,		# similar to inclusion_probs1, but for trait 2.
+									sim_filter			= NULL,		# optional callback function, taking two arguments (S1 & S2) and returning a boolean, indicating whether to accept a simulation as valid for bootstrapping depending on the hypothetical observed states. Each input S1 & S2 will be a list of length Ntrees, with S1[[tr]] & S2[[tr]] each being an integer vector specifying trait1 & trait2 states for the tr'th tree. Entries in S1[[tr]] and S2[[tr]] may be NA (non-observed states). sim_filter may itself be probabilistic, i.e., return TRUE or FALSE randomly, conditioned on the input tip states. This function may be used to implement (and inform the bootstrap of) biases in which traits (or trait pairs) are being investigated to begin with, depending on their observed distribution.
 									null_rate_model1 	= "ARD",	# character, rate model to assume for trait 1 under the null hypothesis. Either "ER" or "SYM" or "ARD" or "SUEDE". The format and interpretation is the same as for fit_mk.
 									null_rate_model2 	= "ARD",	# character, rate model to assume for trait 1 under the null hypothesis. Either "ER" or "SYM" or "ARD" or "SUEDE". The format and interpretation is the same as for fit_mk.
 									root_prior			= "stationary", # character, prior probability distribution of the root's states, used to calculate the each model's likelihood during fitting. For details see the documentation of fit_mk(). This does NOT affect the model simulations, where the root state is always drawn from the stationary distribution.
@@ -15,6 +16,8 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 									Ntrials_sim 		= 1,		# (int) number of trials (starting points) for fitting each transition matrix to the simulated data. Only relevant if include_lrt==TRUE.
 									Nthreads 			= -1,		# integer, number of parallel threads to use whenever applicable. If negative, this defines the number of desired threads minus the number of available cores. Only works on Linux/UNIX/MacOS; for Windows, all computation is done in a single thread.
 									Nsimulations		= 1000,		# integer, number of simulations to perform of the null, for estimating statistical significances. A larger Nsims improves the accuracy of the estimated P-values (especially if P values are small), at the expense of longer computation.
+									max_sim_attempts	= 10000,	# integer, maximum number of simulations to attempt to obtain Nsimulations valid simulations. Only relevant if sim_filter is not NULL.
+									max_sim_batch		= 10000,	# integer, maximum number of null simulations to generate at once, when attempting to reach Nsimulations valid simulations. Memory usage scales linearly with this number (times the number of tips), so keep it moderate. Only relevant if sim_filter is not NULL.
 									max_model_runtime	= NULL,		# optional maximum time (in seconds) to allocate for each likelihood evaluation per tree, during fitting. Use this to escape from badly parameterized models during fitting (this will likely cause the affected fitting trial to fail). If NULL or <=0, this option is ignored.
 									include_lrt			= FALSE,	# whether to include a likelihood-ratio test. This requires additional computation due to many additional model fits. If only the correlation analysis is required, set this to FALSE to save computing resources.
 									heterogeneous		= FALSE,	# whether to fit hidden Markov models with rate heterogeneity, as proposed by Boyko & Beaulieu (2023), i.e. where the transition rates between states depend on a hidden binary state that evolves independently according to a separate Markov model. If FALSE, non-hidden Markov models are fitted.
@@ -210,26 +213,9 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 		null_transition_matrix 	= array(null_fit$transition_matrix, dim=c(Nstates[[1]],Nstates[[2]],2,Nstates[[1]],Nstates[[2]],2)) # 6D array listing the transition rates between multi-states (s1,s2,h)
 		stationary_probs_hj		= array(get_stationary_distribution(null_fit$transition_matrix), dim=c(Nstates[[1]], Nstates[[2]], 2))
 		null_stationaries  		= list(sum_across(stationary_probs_hj, axes=c(2,3)), sum_across(stationary_probs_hj, axes=c(1,3))) # compute the marginal stationary probabilities for each trait, by integrating over the other trait and over the hidden binnary states
-		if(Nsimulations>0){
-			if(verbose) cat(sprintf("%sSimulating heterogeneous Markov chain null model..\n",verbose_prefix))
-			for(tr in seq_len(Ntrees)){
-				Ntips0 = length(trees[[tr]]$tip.label)
-				# simulate the true tip states
-				states0 = simulate_mk_model(tree				= trees[[tr]], 
-											Q					= null_fit$transition_matrix, 
-											root_probabilities	= "stationary",
-											include_tips		= TRUE, 
-											include_nodes		= FALSE, 
-											Nsimulations		= Nsimulations,
-											drop_dims			= FALSE)$tip_states
-				states0 = array(arrayInd(states0, .dim = c(Nstates[[1]], Nstates[[2]], 2)), dim=c(nrow(states0), ncol(states0), 3L)) # convert to multi-indices, i.e., a 3D array of size Nsimulations x Ntips0 x 3, with states0[r,i,1] being the simulated state of trait 1, states0[r,i,2] being the simulated state of trait 2, and states0[r,i,3] being the simulated hidden state, at any given tip i during the r'th simulation.
-				null_states[[1]][[tr]] = states0[,,1]
-				null_states[[2]][[tr]] = states0[,,2]
-			}
-		}
 	}else{
 		# The null for the two traits can be split into two independent Markov processes
-		# fit and simulate the null model for each trait
+		# fit a separate partial null model for each trait
 		null_fits = vector(mode="list", length=2)
 		for(trait in c(1,2)){
 			if(Nstates[[trait]]==1) return(list(success=FALSE, error=sprintf("Trait %d needs to comprise at least 2 states for a meaningful correlation analysis.",trait)))
@@ -246,32 +232,53 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 						Nthreads 				= Nthreads)
 			if(!fit$success) return(list(success=FALSE, error=sprintf("Could not fit Markov chain null model to trait %d: %s",trait,fit$error)))
 			null_fits[[trait]] = fit
-	
-			if(Nsimulations>0){
-				if(verbose) cat(sprintf("%sSimulating Markov chain null model for trait %d..\n",verbose_prefix,trait))
-				null_states[[trait]] = vector(mode="list", length=Ntrees)
-				for(tr in seq_len(Ntrees)){
-					Ntips0 = length(trees[[tr]]$tip.label)
-					# simulate the true tip states
-					states0 = simulate_mk_model(tree				= trees[[tr]], 
-												Q					= fit$transition_matrix, 
-												root_probabilities	= "stationary",
-												include_tips		= TRUE, 
-												include_nodes		= FALSE, 
-												Nsimulations		= Nsimulations,
-												drop_dims			= FALSE)$tip_states
-					null_states[[trait]][[tr]] = states0
-				}
-			}
 		}
 		null_loglikelihood = null_fits[[1]]$loglikelihood + null_fits[[2]]$loglikelihood # combined/joint likelihood of the two null models
 		null_Nrates		   = null_fits[[1]]$Nrates + null_fits[[2]]$Nrates # total number of fitted rate parameters
 		null_stationaries   = lapply(c(1,2), FUN=function(trait) get_stationary_distribution(null_fits[[trait]]$transition_matrix)) # each null_stationaries[[trait]] will be a numeric vector of size Nstates[[trait]], listing stationary state probabilities under the null model
 	}
 	
-	# apply emission matrixes (value_probs) and inclusion probs to simulated data, to generate observed tip states
-	null_sims = vector(mode="list", length=2) # null_sims[[trait]][[r]][[tr]] will be an integer vector of size Ntips[[tr]] with values in 1,..,Nstates[trait], specifying the simulated tip states for the tr'th tree during the r'th simulation for the given trait
-	if(Nsimulations>0){
+	
+	
+	aux_simulate_null = function(Nsimulations0){
+		if(Nsimulations0==0) return(list(list(),list()))
+		null_states = list(vector(mode="list", length=Ntrees), vector(mode="list", length=Ntrees)) # preallocate space to store simulated true states for both traits. Hence, null_states[[trait]][[tr]] will be an integer matrix of size Nsimulations0 x Ntips[[tr]] with values in 1,..,Nstates[trait], specifying the simulated (hidden) tip states for the tr'th tree during each simulation for the given trait
+		if(heterogeneous){
+			if(verbose) cat(sprintf("%sSimulating heterogeneous Markov chain null model %d times..\n",verbose_prefix,Nsimulations0))
+			for(tr in seq_len(Ntrees)){
+				Ntips0 = length(trees[[tr]]$tip.label)
+				# simulate the true tip states
+				states0 = simulate_mk_model(tree				= trees[[tr]], 
+											Q					= null_fit$transition_matrix, 
+											root_probabilities	= "stationary",
+											include_tips		= TRUE, 
+											include_nodes		= FALSE, 
+											Nsimulations		= Nsimulations0,
+											drop_dims			= FALSE)$tip_states
+				states0 = array(arrayInd(states0, .dim = c(Nstates[[1]], Nstates[[2]], 2)), dim=c(nrow(states0), ncol(states0), 3L)) # convert to multi-indices, i.e., a 3D array of size Nsimulations0 x Ntips0 x 3, with states0[r,i,1] being the simulated state of trait 1, states0[r,i,2] being the simulated state of trait 2, and states0[r,i,3] being the simulated hidden state, at any given tip i during the r'th simulation.
+				null_states[[1]][[tr]] = states0[,,1]
+				null_states[[2]][[tr]] = states0[,,2]
+			}
+		}else{
+			for(trait in c(1,2)){
+				if(verbose) cat(sprintf("%sSimulating Markov chain null model %d times for trait %d..\n",verbose_prefix,Nsimulations0,trait))
+				for(tr in seq_len(Ntrees)){
+					Ntips0 = length(trees[[tr]]$tip.label)
+					# simulate the true tip states
+					states0 = simulate_mk_model(tree				= trees[[tr]], 
+												Q					= null_fits[[trait]]$transition_matrix, 
+												root_probabilities	= "stationary",
+												include_tips		= TRUE, 
+												include_nodes		= FALSE, 
+												Nsimulations		= Nsimulations0,
+												drop_dims			= FALSE)$tip_states
+					null_states[[trait]][[tr]] = states0
+				}
+			}
+		}
+
+		# apply emission matrixes (value_probs) and inclusion probs to simulated data, to generate observed tip states
+		null_sims = vector(mode="list", length=2) # null_sims[[trait]][[r]][[tr]] will be an integer vector of size Ntips[[tr]] with values in 1,..,Nstates[trait], specifying the simulated tip states for the tr'th tree during the r'th simulation for the given trait
 		for(trait in c(1,2)){
 			Nstates0 		  = Nstates[[trait]]
 			null_stationaries0 = null_stationaries[[trait]]
@@ -286,8 +293,17 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 				}else{
 					# simulate errors in the 'observed' tip states based on the simulated true tip states and the provided value probs
 					# Hence, each state null_states0[sm,tp] is mapped to a randomly chosen observation sims0[sm,tp] according to the probabilities value_probs[[trait]][[tr]][tp,null_states0[sm,tp],]
-					probs0  = matrix(value_probs[[trait]][[tr]][cbind(rep(seq_len(Ntips0), each=Nsimulations, times=Nstates0), rep(as.vector(null_states0),times=Nstates0), rep(seq_len(Nstates0),each=Nsimulations*Ntips0))], nrow=Nsimulations*Ntips0, ncol=Nstates0) # probs0[i,] are the probabilities of observed states for each unique (r,tp) pair, where (r,tp) enumerates all simulation-tip combos in column-major format				
-					sims0   = matrix(apply(probs0, 1, FUN=function(p){ sample(Nstates0, 1, prob=p) }), nrow=Nsimulations, ncol=Ntips0, byrow=FALSE)
+					# Inverse-CDF sampling, vectorized: observed state = 1 + #{k<Nstates0 : u > P(observed<=k | tip, true state)}
+					# This avoids building an (Nsimulations0*Ntips0*Nstates0) x 3 index matrix and avoids calling sample() separately for every simulation-tip combo
+					value_probs0		= value_probs[[trait]][[tr]] # 3D array of size Ntips0 x Nstates0 x Nstates0
+					uniform_draws		= runif(length(null_states0)) # one uniform per (r,tp) combo, in column-major order of null_states0
+					lookup_indices		= rep(seq_len(Ntips0), each=Nsimulations0) + Ntips0*(as.vector(null_states0)-1L) # linear index into a Ntips0 x Nstates0 matrix, for each (r,tp) combo
+					sims0				= matrix(1L, nrow=Nsimulations0, ncol=Ntips0)
+					for(k in seq_len(Nstates0-1L)){
+						cumulative_probs_k	= rowSums(value_probs0[,,seq_len(k),drop=FALSE], dims=2) # Ntips0 x Nstates0 matrix, P(observed<=k | tip, true state)
+						sims0				= sims0 + (uniform_draws > cumulative_probs_k[lookup_indices])
+					}
+					rm(uniform_draws, lookup_indices)
 				}
 				if(is.null(inclusion_probs[[trait]]) || is.null(inclusion_probs[[trait]][[tr]])){
 					# set the same tips to NA as in the input data
@@ -302,14 +318,50 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 				}
 				sims[[tr]] = sims0
 			}
-			null_sims[[trait]] = lapply(seq_len(Nsimulations), FUN=function(r){ lapply(seq_len(Ntrees), FUN=function(tr){ sims[[tr]][r,] })})
+			null_sims[[trait]] = lapply(seq_len(Nsimulations0), FUN=function(r){ lapply(seq_len(Ntrees), FUN=function(tr){ sims[[tr]][r,] })})
+		}
+		if(!is.null(sim_filter)){
+			# invalidate a subset of simulations depending on the hypothetical observed states
+			keep_sims = which(sapply(seq_len(Nsimulations0), FUN=function(r) sim_filter(null_sims[[1]][r], null_sims[[2]][r])))
+			null_sims[[1]] = null_sims[[1]][keep_sims]
+			null_sims[[2]] = null_sims[[2]][keep_sims]
+		}
+		return(null_sims)
+	}
+	
+	if(Nsimulations>0){
+		if(is.null(sim_filter)){
+			null_sims = aux_simulate_null(Nsimulations)
+		}else{
+			# generate simulations repeatedly until obtaining a sufficient number of valid simulations
+			# the number of simulations to attempt next at each iteration is determined based on the success rate so far and the number of valid simulations still required
+			Nsimulations_attempted 	= 0
+			null_sims 				= list(list(), list())
+			while(Nsimulations_attempted<max_sim_attempts){
+				Nsimulations0 			= (if(Nsimulations_attempted==0) Nsimulations else as.integer(min(max_sim_attempts-Nsimulations_attempted,1.5*(Nsimulations-length(null_sims[[1]]))*(Nsimulations_attempted/max(1,length(null_sims[[1]])))))) # number of simulations to attempt next
+				Nsimulations0			= max(1L, min(Nsimulations0, as.integer(max_sim_batch))) # cap batch size, to bound peak memory
+				null_sims0 				= aux_simulate_null(Nsimulations0)
+				Nsimulations_attempted 	= Nsimulations_attempted + Nsimulations0
+				null_sims[[1]] = c(null_sims[[1]],null_sims0[[1]])
+				null_sims[[2]] = c(null_sims[[2]],null_sims0[[2]])
+				if(length(null_sims[[1]])>=Nsimulations) break
+			}
+			sim_acceptance_rate = length(null_sims[[1]])/Nsimulations_attempted
+			if(length(null_sims[[1]])>Nsimulations){
+				# trim any excess simulations
+				null_sims[[1]] = null_sims[[1]][seq_len(Nsimulations)]
+				null_sims[[2]] = null_sims[[2]][seq_len(Nsimulations)]
+			}
+			if(verbose && (length(null_sims[[1]])<0.9*Nsimulations)) cat(sprintf("%sWARNING: A large fraction of simulations (%.1f%%) does not pass the sim filter; settling for only %d simulations\n",verbose_prefix,(1-sim_acceptance_rate)*100,length(null_sims[[1]])))
+			Nsimulations = length(null_sims[[1]])
+			if(Nsimulations==0) return(list(success=FALSE, error="No valid simulations available for bootstrapping"))
 		}
 	}
 	
 	# compute correlation coefficients for simulated data
 	# Eventually, sim_stats will be a data.frame with size Nsimulations x Ncorrelation_coefficients
 	if(verbose && (Nsimulations>0)) cat(sprintf("%sComputing correlations for simulated data..\n",verbose_prefix))
-	sim_stats = parallel::mclapply(seq_len(Nsimulations), FUN=function(r){ aux_summary_stats(null_sims[[1]][[r]], null_sims[[2]][[r]]) })
+	sim_stats = parallel::mclapply(seq_len(Nsimulations), FUN=function(r){ aux_summary_stats(null_sims[[1]][[r]], null_sims[[2]][[r]]) }, mc.cores=Nthreads)
 	sim_stats = data.frame(	"Pearson"  = vapply(sim_stats, '[[', 0.0, "Pearson"),
 							"Spearman" = vapply(sim_stats, '[[', 0.0, "Spearman"),
 							"NMI"      = vapply(sim_stats, '[[', 0.0, "NMI"))
@@ -318,7 +370,7 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 	# Eventually, naive_stats will be a data.frame with size Nsimulations x Ncorrelation_coefficients
 	if(verbose && (Nsimulations>0)) cat(sprintf("%sComputing correlations for naively permutted data..\n",verbose_prefix))
 	flat_tip_states = list(unlist(tip_states[[1]]), unlist(tip_states[[2]])) # flat_tip_states[[k]] will be an integer vector listing the states of all tips across all trees for the k'th trait, i.e., concatenated across all trees
-	naive_stats = parallel::mclapply(seq_len(Nsimulations), FUN=function(r){ aux_summary_stats(sample(flat_tip_states[[1]],size=Ntips_total,replace=FALSE), flat_tip_states[[2]]) })
+	naive_stats = parallel::mclapply(seq_len(Nsimulations), FUN=function(r){ aux_summary_stats(sample(flat_tip_states[[1]],size=Ntips_total,replace=FALSE), flat_tip_states[[2]]) }, mc.cores=Nthreads)
 	naive_stats = data.frame("Pearson"  = vapply(naive_stats, '[[', 0.0, "Pearson"),
 							"Spearman" = vapply(naive_stats, '[[', 0.0, "Spearman"),
 							"NMI"      = vapply(naive_stats, '[[', 0.0, "NMI"))
@@ -359,9 +411,9 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 						check_input 			= TRUE,
 						Nthreads 				= Nthreads)
 		if(!full_fit$success) return(list(success=FALSE, error=sprintf("Could not fit full Markov chain model to the combined traits: %s",full_fit$error)))
-		LRT 		= 2*(full_fit$loglikelihood - null_loglikelihood) # the likelihood ratio test statistic
-		LRT_df 		= full_rate_model$Nrates - null_Nrates
-		LRT_P1_chi2 = pchisq(LRT, df=LRT_df, lower.tail=FALSE) # chi2-approximation of the significance of the LRT statistic, valid asymptotically when the number of trait transitions in the tree is very large
+		LRT    = 2*(full_fit$loglikelihood - null_loglikelihood) # the likelihood ratio test statistic
+		LRT_df = full_rate_model$Nrates - null_Nrates
+		LRT_Pright_chi2 = pchisq(LRT, df=LRT_df, lower.tail=FALSE) # chi2-approximation of the significance of the LRT statistic, valid asymptotically when the number of trait transitions in the tree is very large
 	}
 	
 	# Function for computing the LRT test statistic for a single simulated dataset
@@ -452,6 +504,7 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 	results = list(	success				= TRUE, 
 					Nstates1			= Nstates[[1]],
 					Nstates2			= Nstates[[2]],
+					Nsimulations		= Nsimulations,
 					null_Nrates			= null_Nrates,
 					null_loglikelihood	= null_loglikelihood)
 	if(heterogeneous){
@@ -467,20 +520,26 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 	}
 	for(stat in colnames(sim_stats)){
 		results[[stat]] = stats[[stat]]
-		results[[sprintf("%s_P1",stat)]] 		= (if(stats[[stat]]>=0) mean(sim_stats[,stat]>=stats[[stat]], na.rm=TRUE) else mean(sim_stats[,stat]<=stats[[stat]], na.rm=TRUE)) # one-sided significance
+		results[[sprintf("%s_Pright",stat)]] = mean(sim_stats[,stat]>=stats[[stat]], na.rm=TRUE) # right-tailer significance
+		if(stat!="NMI"){
+			results[[sprintf("%s_Pleft",stat)]]   = mean(sim_stats[,stat]<=stats[[stat]], na.rm=TRUE) # left-tailed significance
+			results[[sprintf("%s_Pdouble",stat)]] = mean(abs(sim_stats[,stat])>=abs(stats[[stat]]), na.rm=TRUE) # two-sided significance
+		}
 		results[[sprintf("%s_mean_null",stat)]] = mean(sim_stats[,stat], na.rm=TRUE)
 		results[[sprintf("%s_std_null",stat)]]  = sd(sim_stats[,stat], na.rm=TRUE)
 		results[[sprintf("%s_sims",stat)]] 		= sim_stats[,stat]
-		if(stat!="NMI") results[[sprintf("%s_P2",stat)]] = mean(abs(sim_stats[,stat])>=abs(stats[[stat]]), na.rm=TRUE) # two-sided significance
 	}
 	for(stat in colnames(naive_stats)){
-		results[[sprintf("%s_P1_naive",stat)]] = (if(stats[[stat]]>=0) mean(naive_stats[,stat]>=stats[[stat]], na.rm=TRUE) else mean(naive_stats[,stat]<=stats[[stat]], na.rm=TRUE)) # one-sided significance
-		if(stat!="NMI") results[[sprintf("%s_P2_naive",stat)]] = mean(abs(naive_stats[,stat])>=abs(stats[[stat]]), na.rm=TRUE) # two-sided significance
+		results[[sprintf("%s_Pright_naive",stat)]] = mean(naive_stats[,stat]>=stats[[stat]], na.rm=TRUE) # naive right-tailed significance
+		if(stat!="NMI"){
+		results[[sprintf("%s_Pleft_naive",stat)]] = mean(naive_stats[,stat]<=stats[[stat]], na.rm=TRUE) # naive left-tailed significance
+			results[[sprintf("%s_Pdouble_naive",stat)]] = mean(abs(naive_stats[,stat])>=abs(stats[[stat]]), na.rm=TRUE) # double-tailed significance
+		}
 	}
 	if(include_lrt){
 		results$LRT 				= LRT # likelihood ratio test statistic
 		results$LRT_df				= LRT_df # degrees of freedom of asymptotic chi2 approximation of the LRT statistic
-		results$LRT_P1				= mean(LRT_sims>=LRT, na.rm=TRUE) # one-sided significance of the likelihood ratio test statistic estimated from the simulations
+		results$LRT_Pright			= mean(LRT_sims>=LRT, na.rm=TRUE) # right-tailed significance of the likelihood ratio test statistic estimated from the simulations
 		results$LRT_mean_null 		= mean(LRT_sims, na.rm=TRUE)
 		results$LRT_std_null 		= sd(LRT_sims, na.rm=TRUE)
 		results$LRT_sims			= LRT_sims
@@ -494,13 +553,11 @@ correlate_categorical_traits = function(trees, 						# either a single tree in p
 			results$full_transition_matrix = array(full_fit$transition_matrix, dim=c(Nstates[[1]],Nstates[[2]],2,Nstates[[1]],Nstates[[2]],2)) # 6D array listing the transition rates between multi-states (s1,s2,h) in the full model
 		}else{
 			results$full_transition_matrix = array(full_fit$transition_matrix, dim=c(Nstates[[1]],Nstates[[2]],Nstates[[1]],Nstates[[2]])) # 4D array listing the transition rates between multi-states (s1,s2,h) in the full model
-			results$LRT_P1_chi2 = LRT_P1_chi2 # chi2-approximation of the one-sided significance of the likelihood ratio test statistic. Not reliable for the heterogeneous hidden Markov model.
+			results$LRT_Pright_chi2 = LRT_Pright_chi2 # chi2-approximation of the right-tailed significance of the likelihood ratio test statistic. Not reliable for the heterogeneous hidden Markov model.
 		}
+	}
+	if(!is.null(sim_filter)){
+		results$sim_acceptance_rate = sim_acceptance_rate
 	}
 	return(results)
 }
-
-
-
-
-
